@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+"""
+WorldCat MCP Server for Claude Desktop
+Built for Northwestern University Library
+
+Provides Claude Desktop with tools to search WorldCat,
+retrieve full bibliographic records with rich metadata
+(Library of Congress Subject Headings, LC Classification,
+Dewey Decimal, physical descriptions, and more),
+and export citations in RIS/BibTeX format.
+
+Uses the WorldCat Discovery API v2 with OAuth 2.0 (wcapi scope).
+  https://developer.api.oclc.org/worldcat-search-v2
+"""
+
+import os
+from typing import Optional
+from mcp.server.fastmcp import FastMCP
+import httpx
+
+# ── Configuration ──────────────────────────────────────────────────────────
+
+WSKEY = os.environ.get("WORLDCAT_API_KEY", "")
+WSKEY_SECRET = os.environ.get("WORLDCAT_API_SECRET", "")
+TOKEN_URL = "https://oauth.oclc.org/token"
+BASE_URL = "https://americas.discovery.api.oclc.org/worldcat/search/v2"
+
+mcp = FastMCP("WorldCat")
+
+
+# ── Token management ─────────────────────────────────────────────────────
+
+_access_token: str = ""
+
+
+async def _get_token() -> str:
+    """Obtain an access token via OAuth 2.0 client credentials grant."""
+    global _access_token
+    if _access_token:
+        return _access_token
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.post(
+            TOKEN_URL,
+            data={"grant_type": "client_credentials", "scope": "wcapi"},
+            auth=(WSKEY, WSKEY_SECRET),
+            headers={"Accept": "application/json"},
+        )
+        resp.raise_for_status()
+        _access_token = resp.json()["access_token"]
+        return _access_token
+
+
+async def _get_json(path: str, params: dict = None) -> dict:
+    """Make an authenticated GET request returning JSON."""
+    token = await _get_token()
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(
+            f"{BASE_URL}{path}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            params=params or {},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+# ── Response parsing helpers ─────────────────────────────────────────────
+
+def _get_title(rec: dict) -> str:
+    """Extract the main title from a bib record."""
+    title_obj = rec.get("title", {})
+    main_titles = title_obj.get("mainTitles", [])
+    if main_titles:
+        return main_titles[0].get("text", "Untitled")
+    return "Untitled"
+
+
+def _get_creators(rec: dict) -> list[str]:
+    """Extract creator names from a bib record."""
+    contrib = rec.get("contributor", {})
+    creators = contrib.get("creators", [])
+    names = []
+    for c in creators:
+        first = c.get("firstName", {}).get("text", "")
+        second = c.get("secondName", {}).get("text", "")
+        if c.get("isPrimary", False) or not names:
+            if second and first:
+                names.insert(0, f"{second}, {first}")
+            elif second:
+                names.insert(0, second)
+        else:
+            if second and first:
+                names.append(f"{second}, {first}")
+            elif second:
+                names.append(second)
+    return names
+
+
+def _get_primary_creator(rec: dict) -> str:
+    """Get the primary creator name."""
+    creators = _get_creators(rec)
+    return creators[0] if creators else ""
+
+
+def _get_subjects_by_vocab(rec: dict) -> dict[str, list[str]]:
+    """Organize subjects by vocabulary/type."""
+    subjects = rec.get("subjects", [])
+    organized = {}
+
+    for s in subjects:
+        name = s.get("subjectName", {}).get("text", "")
+        vocab = s.get("vocabulary", "Other")
+        sub_type = s.get("subjectType", "")
+        if not name:
+            continue
+
+        # Group by vocabulary
+        key = vocab
+        if key not in organized:
+            organized[key] = []
+        if name not in organized[key]:
+            organized[key].append(name)
+
+    return organized
+
+
+def _get_lcsh_subjects(rec: dict) -> list[str]:
+    """Extract only Library of Congress Subject Headings."""
+    subjects = rec.get("subjects", [])
+    lcsh = []
+    for s in subjects:
+        vocab = s.get("vocabulary", "")
+        if vocab == "Library of Congress Subject Headings":
+            name = s.get("subjectName", {}).get("text", "")
+            if name and name not in lcsh:
+                lcsh.append(name)
+    return lcsh
+
+
+def _get_publisher_info(rec: dict) -> dict:
+    """Extract publisher details."""
+    publishers = rec.get("publishers", [])
+    if not publishers:
+        return {}
+    pub = publishers[0]
+    return {
+        "publisher": pub.get("publisherName", {}).get("text", ""),
+        "place": pub.get("publicationPlace", ""),
+    }
+
+
+def _get_date(rec: dict) -> str:
+    """Extract publication date."""
+    date_obj = rec.get("date", {})
+    return date_obj.get("publicationDate", "") or date_obj.get("machineReadableDate", "")
+
+
+def _parse_bib_record(rec: dict) -> dict:
+    """Parse a WorldCat bib record into a normalized dictionary."""
+    data = {}
+
+    # Identifiers
+    ids = rec.get("identifier", {})
+    data["oclc_number"] = ids.get("oclcNumber", "")
+    if ids.get("lccn"):
+        data["lccn"] = ids["lccn"]
+    if ids.get("isbns"):
+        data["isbn"] = ids["isbns"]
+    if ids.get("issns"):
+        data["issn"] = ids["issns"]
+
+    # Title
+    data["title"] = _get_title(rec)
+    title_obj = rec.get("title", {})
+    if title_obj.get("uniformTitles"):
+        data["uniform_titles"] = title_obj["uniformTitles"]
+
+    # Creators
+    creators = _get_creators(rec)
+    if creators:
+        data["main_author"] = creators[0]
+    if len(creators) > 1:
+        data["added_authors"] = creators[1:]
+
+    # Statement of responsibility
+    contrib = rec.get("contributor", {})
+    sor = contrib.get("statementOfResponsibility", {})
+    if sor.get("text"):
+        data["statement_of_responsibility"] = sor["text"]
+
+    # Classification
+    classification = rec.get("classification", {})
+    if classification.get("lc"):
+        data["lc_classification"] = classification["lc"]
+    if classification.get("dewey"):
+        data["dewey_classification"] = classification["dewey"]
+    if classification.get("nlm"):
+        data["nlm_classification"] = classification["nlm"]
+
+    # Subjects
+    subjects_by_vocab = _get_subjects_by_vocab(rec)
+    if subjects_by_vocab:
+        data["subjects"] = subjects_by_vocab
+
+    # Publisher
+    pub_info = _get_publisher_info(rec)
+    if pub_info.get("publisher"):
+        data["publisher"] = pub_info["publisher"]
+    if pub_info.get("place"):
+        data["pub_place"] = pub_info["place"]
+
+    # Date
+    date = _get_date(rec)
+    if date:
+        data["date"] = date
+
+    # Edition
+    edition = rec.get("edition", {})
+    if edition.get("statement"):
+        data["edition"] = edition["statement"]
+
+    # Language
+    lang = rec.get("language", {})
+    if lang.get("itemLanguage"):
+        data["language"] = lang["itemLanguage"]
+
+    # Format
+    fmt = rec.get("format", {})
+    if fmt.get("generalFormat"):
+        data["general_format"] = fmt["generalFormat"]
+    if fmt.get("specificFormat"):
+        data["specific_format"] = fmt["specificFormat"]
+
+    # Description
+    desc = rec.get("description", {})
+    if desc.get("physicalDescription"):
+        data["physical_description"] = desc["physicalDescription"]
+    if desc.get("genres"):
+        data["genres"] = desc["genres"]
+    summaries = desc.get("summaries", [])
+    if summaries:
+        data["summary"] = summaries[0].get("text", "")
+    contents = desc.get("contents", [])
+    if contents:
+        note = contents[0].get("contentNote", {}).get("text", "")
+        if note:
+            data["contents"] = note
+
+    # Digital access / URLs
+    digital = rec.get("digitalAccessAndLocations", [])
+    if digital:
+        urls = []
+        for d in digital:
+            uri = d.get("uri", "")
+            label = d.get("materialSpecified", "")
+            if uri and not any(x in label.lower() for x in ["image", "cover", "thumbnail"]):
+                urls.append(f"{label}: {uri}" if label else uri)
+        if urls:
+            data["urls"] = urls
+
+    # Related editions
+    related = rec.get("related", {})
+    other_forms = related.get("additionalPhysicalFormEntries", [])
+    if other_forms:
+        data["other_forms"] = [
+            f.get("titles", [""])[0] for f in other_forms if f.get("titles")
+        ]
+
+    # Work / edition cluster
+    work = rec.get("work", {})
+    if work.get("count"):
+        data["edition_count"] = work["count"]
+
+    return data
+
+
+# ── Formatting helpers ───────────────────────────────────────────────────
+
+def _format_brief(i: int, data: dict) -> str:
+    """Format a record as brief search result text."""
+    title = data.get("title", "Untitled")
+    author = data.get("main_author", "")
+    date = data.get("date", "")
+    publisher = data.get("publisher", "")
+    pub_place = data.get("pub_place", "")
+    lc = data.get("lc_classification", "")
+    dewey = data.get("dewey_classification", "")
+    isbns = data.get("isbn", [])
+    oclc = data.get("oclc_number", "")
+    fmt = data.get("specific_format") or data.get("general_format", "")
+    lang = data.get("language", "")
+
+    # Get LCSH subjects
+    lcsh = data.get("subjects", {}).get("Library of Congress Subject Headings", [])
+
+    line = f"{i}. {title}"
+    if author:
+        line += f"\n   Author: {author}"
+    pub_parts = []
+    if pub_place:
+        pub_parts.append(pub_place)
+    if publisher:
+        pub_parts.append(publisher)
+    if date:
+        pub_parts.append(date)
+    if pub_parts:
+        line += f"\n   Published: {', '.join(pub_parts)}"
+    if fmt:
+        line += f"\n   Format: {fmt}"
+    if lang:
+        line += f"\n   Language: {lang}"
+    if lc:
+        line += f"\n   LC Classification: {lc}"
+    if dewey:
+        line += f"\n   Dewey: {dewey}"
+    if isbns:
+        line += f"\n   ISBN: {'; '.join(isbns[:3])}"
+    if lcsh:
+        line += f"\n   LCSH: {'; '.join(lcsh[:5])}"
+    if oclc:
+        line += f"\n   OCLC: {oclc}"
+    return line
+
+
+def _format_full(data: dict) -> str:
+    """Format a record with maximum metadata detail."""
+    lines = []
+
+    if data.get("title"):
+        lines.append(f"Title: {data['title']}")
+    if data.get("uniform_titles"):
+        lines.append(f"Uniform Title: {'; '.join(data['uniform_titles'])}")
+    if data.get("main_author"):
+        lines.append(f"Author: {data['main_author']}")
+    if data.get("added_authors"):
+        lines.append(f"Contributors: {'; '.join(data['added_authors'])}")
+    if data.get("statement_of_responsibility"):
+        lines.append(f"Responsibility: {data['statement_of_responsibility']}")
+    if data.get("edition"):
+        lines.append(f"Edition: {data['edition']}")
+
+    pub_parts = []
+    if data.get("pub_place"):
+        pub_parts.append(data["pub_place"])
+    if data.get("publisher"):
+        pub_parts.append(data["publisher"])
+    if data.get("date"):
+        pub_parts.append(data["date"])
+    if pub_parts:
+        lines.append(f"Publication: {', '.join(pub_parts)}")
+
+    if data.get("physical_description"):
+        lines.append(f"Physical Description: {data['physical_description']}")
+    fmt = data.get("specific_format") or data.get("general_format")
+    if fmt:
+        lines.append(f"Format: {fmt}")
+    if data.get("language"):
+        lines.append(f"Language: {data['language']}")
+
+    lines.append("")
+
+    # Classification & Identifiers
+    if data.get("lc_classification"):
+        lines.append(f"LC Classification: {data['lc_classification']}")
+    if data.get("nlm_classification"):
+        lines.append(f"NLM Classification: {data['nlm_classification']}")
+    if data.get("dewey_classification"):
+        lines.append(f"Dewey Decimal: {data['dewey_classification']}")
+    if data.get("lccn"):
+        lines.append(f"LCCN: {data['lccn']}")
+    if data.get("isbn"):
+        lines.append(f"ISBN: {'; '.join(data['isbn'])}")
+    if data.get("issn"):
+        lines.append(f"ISSN: {'; '.join(data['issn'])}")
+    if data.get("oclc_number"):
+        lines.append(f"OCLC Number: {data['oclc_number']}")
+
+    lines.append("")
+
+    # Subject Headings by vocabulary
+    subjects = data.get("subjects", {})
+    if subjects:
+        lines.append("SUBJECT HEADINGS:")
+        for vocab, terms in subjects.items():
+            lines.append(f"  {vocab}:")
+            for term in terms:
+                lines.append(f"    - {term}")
+
+    if data.get("genres"):
+        lines.append(f"\nGenre/Form: {'; '.join(data['genres'])}")
+
+    if data.get("summary"):
+        lines.append(f"\nSummary:\n{data['summary']}")
+
+    if data.get("contents"):
+        contents = data["contents"]
+        if len(contents) > 800:
+            contents = contents[:800] + "..."
+        lines.append(f"\nContents:\n{contents}")
+
+    if data.get("other_forms"):
+        lines.append("\nOther Forms:")
+        for f in data["other_forms"]:
+            lines.append(f"  - {f}")
+
+    if data.get("urls"):
+        lines.append("\nOnline Access:")
+        for url in data["urls"][:5]:
+            lines.append(f"  - {url}")
+
+    if data.get("edition_count"):
+        lines.append(f"\nEditions: {data['edition_count']} versions in WorldCat")
+
+    return "\n".join(lines)
+
+
+# ── Citation export helpers ──────────────────────────────────────────────
+
+def _record_to_ris(data: dict) -> str:
+    """Convert a parsed record to RIS format."""
+    has_issn = bool(data.get("issn"))
+    ris_type = "JOUR" if has_issn else "BOOK"
+
+    lines = [f"TY  - {ris_type}"]
+    if data.get("title"):
+        lines.append(f"TI  - {data['title']}")
+    if data.get("main_author"):
+        lines.append(f"AU  - {data['main_author']}")
+    for a in data.get("added_authors", []):
+        lines.append(f"AU  - {a}")
+    if data.get("publisher"):
+        lines.append(f"PB  - {data['publisher']}")
+    if data.get("pub_place"):
+        lines.append(f"CY  - {data['pub_place']}")
+    if data.get("date"):
+        lines.append(f"PY  - {data['date']}")
+    if data.get("edition"):
+        lines.append(f"ET  - {data['edition']}")
+    for isbn in data.get("isbn", [])[:1]:
+        lines.append(f"SN  - {isbn}")
+    for issn in data.get("issn", [])[:1]:
+        lines.append(f"SN  - {issn}")
+    if data.get("lc_classification"):
+        lines.append(f"CN  - {data['lc_classification']}")
+    if data.get("dewey_classification"):
+        lines.append(f"CN  - DDC: {data['dewey_classification']}")
+    # Include LCSH as keywords
+    lcsh = data.get("subjects", {}).get("Library of Congress Subject Headings", [])
+    for term in lcsh:
+        lines.append(f"KW  - {term}")
+    if data.get("summary"):
+        lines.append(f"AB  - {data['summary']}")
+    if data.get("oclc_number"):
+        lines.append(f"AN  - OCLC:{data['oclc_number']}")
+    if data.get("language"):
+        lines.append(f"LA  - {data['language']}")
+    for url in data.get("urls", [])[:1]:
+        # Strip label prefix if present
+        u = url.split(": ", 1)[-1] if ": " in url else url
+        lines.append(f"UR  - {u}")
+    lines.append("ER  - ")
+    return "\n".join(lines)
+
+
+def _record_to_bibtex(data: dict) -> str:
+    """Convert a parsed record to BibTeX format."""
+    bib_type = "article" if data.get("issn") else "book"
+    author = data.get("main_author", "unknown")
+    last_name = author.split(",")[0].strip() if "," in author else author.split()[0] if author else "unknown"
+    last_name = "".join(c for c in last_name if c.isalnum())
+    year = data.get("date", "nd")
+    key = f"{last_name}{year}"
+
+    lines = [f"@{bib_type}{{{key},"]
+    if data.get("title"):
+        lines.append(f"  title = {{{data['title']}}},")
+    authors = []
+    if data.get("main_author"):
+        authors.append(data["main_author"])
+    authors.extend(data.get("added_authors", []))
+    if authors:
+        lines.append(f"  author = {{{' and '.join(authors)}}},")
+    if data.get("publisher"):
+        lines.append(f"  publisher = {{{data['publisher']}}},")
+    if data.get("pub_place"):
+        lines.append(f"  address = {{{data['pub_place']}}},")
+    if year != "nd":
+        lines.append(f"  year = {{{year}}},")
+    if data.get("edition"):
+        lines.append(f"  edition = {{{data['edition']}}},")
+    for isbn in data.get("isbn", [])[:1]:
+        lines.append(f"  isbn = {{{isbn}}},")
+    for issn in data.get("issn", [])[:1]:
+        lines.append(f"  issn = {{{issn}}},")
+    if data.get("lc_classification"):
+        lines.append(f"  note = {{LC: {data['lc_classification']}}},")
+    lcsh = data.get("subjects", {}).get("Library of Congress Subject Headings", [])
+    if lcsh:
+        lines.append(f"  keywords = {{{'; '.join(lcsh)}}},")
+    if data.get("summary"):
+        ab = data["summary"]
+        if len(ab) > 500:
+            ab = ab[:500] + "..."
+        lines.append(f"  abstract = {{{ab}}},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+# ── Store last search results for export ─────────────────────────────────
+
+_last_results: list[dict] = []
+
+
+# ── Tools ────────────────────────────────────────────────────────────────
+
+@mcp.tool()
+async def worldcat_search(
+    query: str,
+    search_type: str = "keyword",
+    count: int = 10,
+    start: int = 1,
+    frbrGrouping: str = "on",
+) -> str:
+    """
+    Search WorldCat for books, journals, articles, and other library materials worldwide.
+
+    Returns brief records with title, author, publication info, LC Classification,
+    Dewey Decimal, ISBN, LCSH subject headings, and OCLC number.
+
+    Args:
+        query: Search terms. For keyword/title/author/subject searches, provide
+               natural language terms. For ISBN/ISSN/OCLC searches, provide the
+               identifier. For advanced, provide a raw CQL query.
+        search_type: One of: keyword, title, author, subject, isbn, issn, oclc, advanced
+                     - keyword: searches all fields (srw.kw)
+                     - title: searches title field (srw.ti)
+                     - author: searches author field (srw.au)
+                     - subject: searches LCSH subject headings (srw.su)
+                     - isbn: searches by ISBN (srw.bn)
+                     - issn: searches by ISSN (srw.in)
+                     - oclc: searches by OCLC number (srw.no)
+                     - advanced: pass a raw CQL query (e.g. 'srw.ti="climate change" AND srw.su="policy"')
+        count: Number of results to return (max 100, default 10)
+        start: Starting record position for pagination (default 1)
+        frbrGrouping: "on" to group editions together, "off" for individual records (default "on")
+    """
+    global _last_results
+
+    type_map = {
+        "keyword": lambda q: q,
+        "title":   lambda q: f"ti:{q}",
+        "author":  lambda q: f"au:{q}",
+        "subject": lambda q: f"su:{q}",
+        "isbn":    lambda q: f"bn:{q}",
+        "issn":    lambda q: f"in:{q}",
+        "oclc":    lambda q: f"no:{q}",
+        "advanced": lambda q: q,
+    }
+    builder = type_map.get(search_type, type_map["keyword"])
+    api_query = builder(query)
+
+    params = {
+        "q": api_query,
+        "limit": min(count, 100),
+        "offset": max(start, 1),
+        "groupRelatedEditions": "true" if frbrGrouping == "on" else "false",
+    }
+
+    try:
+        data = await _get_json("/bibs", params)
+
+        total = data.get("numberOfRecords", 0)
+        records = data.get("bibRecords", [])
+
+        if not records:
+            _last_results = []
+            return f"No results found for: {query}"
+
+        parsed = [_parse_bib_record(r) for r in records]
+        _last_results = parsed
+
+        header = f"WorldCat Search: {total} total results, showing {len(parsed)} (from record {start})\n"
+        header += f"Query: {api_query}\n"
+        header += "=" * 60 + "\n\n"
+        body = "\n\n".join(_format_brief(i, d) for i, d in enumerate(parsed, start))
+        return header + body
+
+    except httpx.HTTPStatusError as e:
+        return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def worldcat_get_record(oclc_number: str) -> str:
+    """
+    Retrieve a full bibliographic record from WorldCat by OCLC number.
+
+    Returns comprehensive metadata including:
+    - Title, author, contributors
+    - Publication information (publisher, place, date)
+    - Physical description (pages, dimensions)
+    - Library of Congress Classification
+    - NLM Classification (medical works)
+    - Dewey Decimal Classification
+    - LCCN, ISBN, ISSN, and other identifiers
+    - Library of Congress Subject Headings (LCSH) - topical, geographic, personal, corporate
+    - Genre/Form terms
+    - Chronological subject terms
+    - Uncontrolled keywords
+    - Series information
+    - Notes, bibliography, contents
+    - Summary/abstract
+    - Content/Media/Carrier types (RDA)
+    - Online access URLs
+
+    Args:
+        oclc_number: The OCLC control number (e.g. "1234567890")
+    """
+    try:
+        oclc_clean = oclc_number.strip()
+        data = await _get_json("/bibs", {"q": f"no:{oclc_clean}", "limit": 1})
+
+        records = data.get("bibRecords", [])
+        if not records:
+            return f"No record found for OCLC number: {oclc_number}"
+
+        parsed = _parse_bib_record(records[0])
+        return _format_full(parsed)
+
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return f"No record found for OCLC number: {oclc_number}"
+        return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def worldcat_get_editions(oclc_number: str, count: int = 10) -> str:
+    """
+    Get other editions and formats of a work from WorldCat.
+
+    Useful for finding different editions (hardcover, paperback, ebook, audiobook),
+    translations, or reprints of the same work.
+
+    Args:
+        oclc_number: The OCLC control number of the work
+        count: Maximum number of editions to return (default 10)
+    """
+    try:
+        oclc_clean = oclc_number.strip()
+        # Search with grouping off to find individual editions
+        data = await _get_json("/bibs", {
+            "q": f"no:{oclc_clean}",
+            "limit": 1,
+        })
+
+        records = data.get("bibRecords", [])
+        if not records:
+            return f"No record found for OCLC number: {oclc_number}"
+
+        rec = records[0]
+        title = _get_title(rec)
+        author = _get_primary_creator(rec)
+
+        # Search for the same title+author with grouping off
+        search_q = f'ti:"{title}"'
+        if author:
+            last = author.split(",")[0].strip()
+            search_q += f" AND au:{last}"
+
+        edition_data = await _get_json("/bibs", {
+            "q": search_q,
+            "limit": min(count, 100),
+            "groupRelatedEditions": "false",
+        })
+
+        edition_records = edition_data.get("bibRecords", [])
+        if not edition_records:
+            return f"No other editions found for OCLC number: {oclc_number}"
+
+        parsed = [_parse_bib_record(r) for r in edition_records]
+        total = edition_data.get("numberOfRecords", len(parsed))
+
+        header = f"Editions for OCLC {oclc_number}: {total} total, showing {len(parsed)}\n"
+        header += "=" * 60 + "\n\n"
+        body = "\n\n".join(_format_brief(i, d) for i, d in enumerate(parsed, 1))
+        return header + body
+
+    except httpx.HTTPStatusError as e:
+        return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def worldcat_get_citations(oclc_number: str, format: str = "all") -> str:
+    """
+    Get formatted citations for a WorldCat record in standard citation styles.
+
+    Returns citations in APA, Chicago, Harvard, MLA, and Turabian formats.
+
+    Args:
+        oclc_number: The OCLC control number
+        format: Citation style - "apa", "chicago", "harvard", "mla", "turabian", or "all" (default)
+    """
+    try:
+        oclc_clean = oclc_number.strip()
+        data = await _get_json("/bibs", {"q": f"no:{oclc_clean}", "limit": 1})
+
+        records = data.get("bibRecords", [])
+        if not records:
+            return f"No record found for OCLC number: {oclc_number}"
+
+        parsed = _parse_bib_record(records[0])
+        title = parsed.get("title", "Untitled")
+        author = parsed.get("main_author", "")
+        publisher = parsed.get("publisher", "")
+        pub_place = parsed.get("pub_place", "")
+        year = parsed.get("date", "n.d.")
+
+        author_last = author.split(",")[0].strip() if "," in author else author
+        author_first = author.split(",")[1].strip() if "," in author else ""
+        author_apa = f"{author_last}, {author_first[0]}." if author_first else author_last
+        author_mla = f"{author_last}, {author_first}" if author_first else author_last
+        author_chicago = author_mla
+
+        styles = ["apa", "chicago", "harvard", "mla", "turabian"] if format == "all" else [format]
+        results = []
+
+        for style in styles:
+            if style == "apa":
+                cite = f"{author_apa} ({year}). *{title}*. {publisher}."
+            elif style == "chicago":
+                cite = f"{author_chicago}. *{title}*. {pub_place}: {publisher}, {year}."
+            elif style == "harvard":
+                cite = f"{author_last}, {author_first[0] + '.' if author_first else ''} ({year}) *{title}*. {pub_place}: {publisher}."
+            elif style == "mla":
+                cite = f"{author_mla}. *{title}*. {publisher}, {year}."
+            elif style == "turabian":
+                cite = f"{author_chicago}. *{title}*. {pub_place}: {publisher}, {year}."
+            else:
+                continue
+            results.append(f"{style.upper()}:\n{cite}")
+
+        header = f"Citations for OCLC {oclc_number}\n"
+        header += "=" * 60 + "\n\n"
+        return header + "\n\n".join(results)
+
+    except httpx.HTTPStatusError as e:
+        return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def worldcat_search_by_subject(
+    subject: str,
+    count: int = 10,
+    start: int = 1,
+) -> str:
+    """
+    Search WorldCat specifically by Library of Congress Subject Headings (LCSH).
+
+    Use standard LCSH form with subdivisions separated by "--".
+    Examples:
+        - "Climate change"
+        - "African Americans -- History"
+        - "Machine learning"
+        - "United States -- Foreign relations -- China"
+
+    Args:
+        subject: LCSH subject heading or topical term
+        count: Number of results (max 100, default 10)
+        start: Starting record position (default 1)
+    """
+    return await worldcat_search(
+        query=subject,
+        search_type="subject",
+        count=count,
+        start=start,
+    )
+
+
+@mcp.tool()
+async def worldcat_export_ris() -> str:
+    """
+    Export the most recent worldcat_search results as RIS format.
+    Save output as a .ris file and import into Zotero: File -> Import.
+    """
+    if not _last_results:
+        return "No results to export. Run worldcat_search first."
+    records = [_record_to_ris(data) for data in _last_results]
+    count = len(records)
+    return f"RIS Export ({count} records) -- Save as .ris and import into Zotero:\n\n" + "\n\n".join(records)
+
+
+@mcp.tool()
+async def worldcat_export_bibtex() -> str:
+    """
+    Export the most recent worldcat_search results as BibTeX format.
+    """
+    if not _last_results:
+        return "No results to export. Run worldcat_search first."
+    records = [_record_to_bibtex(data) for data in _last_results]
+    count = len(records)
+    return f"BibTeX Export ({count} records):\n\n" + "\n\n".join(records)
+
+
+# ── Run ──────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    mcp.run()
