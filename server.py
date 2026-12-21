@@ -280,6 +280,22 @@ def _parse_bib_record(rec: dict) -> dict:
     return data
 
 
+# ── Paging ───────────────────────────────────────────────────────────────
+
+# OCLC's specification says `offset` counts from 0 and `limit` is at most 50.
+# A live check on 2026-12-21 found otherwise: offsets count from 1 (0 is read
+# as 1; offset 2 starts at the second record) and pages of 200 come back whole.
+# So `start` is sent as it is, and pages stay capped at 100 to keep replies small.
+MAX_LIMIT = 100
+
+
+def _page_params(count: int, start: int) -> tuple[int, int]:
+    """Turn the tools' count and start (both counting from 1) into the API's limit and offset."""
+    limit = min(max(int(count), 1), MAX_LIMIT)
+    offset = max(int(start), 1)
+    return limit, offset
+
+
 # ── Duplicate records ────────────────────────────────────────────────────
 
 def _normalize_isbn(raw: str) -> str:
@@ -651,7 +667,7 @@ async def worldcat_search(
                      - oclc: searches by OCLC number (srw.no)
                      - advanced: pass a raw CQL query (e.g. 'srw.ti="climate change" AND srw.su="policy"')
         count: Number of results to return (max 100, default 10)
-        start: Starting record position for pagination (default 1)
+        start: Position of the first result to return, counting from 1 (default 1)
         frbrGrouping: "on" to group editions together, "off" for individual records (default "on")
     """
     global _last_results
@@ -668,11 +684,13 @@ async def worldcat_search(
     }
     builder = type_map.get(search_type, type_map["keyword"])
     api_query = builder(query)
+    limit, offset = _page_params(count, start)
+    start = offset
 
     params = {
         "q": api_query,
-        "limit": min(count, 100),
-        "offset": max(start, 1),
+        "limit": limit,
+        "offset": offset,
         "groupRelatedEditions": "true" if frbrGrouping == "on" else "false",
     }
 
@@ -756,7 +774,7 @@ async def worldcat_get_editions(oclc_number: str, count: int = 10) -> str:
 
     Args:
         oclc_number: The OCLC control number of the work
-        count: Maximum number of editions to return (default 10)
+        count: Maximum number of editions to return (max 100, default 10)
     """
     try:
         oclc_clean = oclc_number.strip()
@@ -782,7 +800,7 @@ async def worldcat_get_editions(oclc_number: str, count: int = 10) -> str:
 
         edition_data = await _get_json("/bibs", {
             "q": search_q,
-            "limit": min(count, 100),
+            "limit": _page_params(count, 1)[0],
             "groupRelatedEditions": "false",
         })
 
@@ -882,7 +900,7 @@ async def worldcat_search_by_subject(
     Args:
         subject: LCSH subject heading or topical term
         count: Number of results (max 100, default 10)
-        start: Starting record position (default 1)
+        start: Position of the first result, counting from 1 (default 1)
     """
     return await worldcat_search(
         query=subject,
