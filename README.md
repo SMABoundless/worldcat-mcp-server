@@ -28,6 +28,12 @@ Records include:
 - Online access URLs
 - Edition counts across libraries
 
+## Possible duplicate records
+
+When results on the same page share an ISBN but have different OCLC numbers, `worldcat_search`, `worldcat_search_by_subject` and `worldcat_get_editions` flag them. Each such record gets a "Same ISBN as result …" line, and a summary follows the results. ISBN-10 and ISBN-13 forms of one number count as the same ISBN.
+
+A shared ISBN often means one item catalogued twice, such as a brief e-book vendor record beside a full one, so a library's holdings may sit on either record. Publishers sometimes reuse an ISBN, so compare the two full records before treating them as one.
+
 ## Setup
 
 ### 1. Get WorldCat API credentials
@@ -79,6 +85,7 @@ claude mcp add worldcat \
 - "What other editions exist for this book?"
 - "Get an APA citation for this WorldCat record"
 - "Search by LCSH subject heading 'African Americans -- History'"
+- "Are any of these results duplicate records of the same book?"
 - "Export these results as RIS for Zotero"
 
 ## License
