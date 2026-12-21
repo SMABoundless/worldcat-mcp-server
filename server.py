@@ -14,6 +14,7 @@ Uses the WorldCat Discovery API v2 with OAuth 2.0 (wcapi scope).
 """
 
 import os
+import re
 from typing import Optional
 try:
     # mcp 2.x renamed FastMCP to MCPServer
@@ -279,10 +280,102 @@ def _parse_bib_record(rec: dict) -> dict:
     return data
 
 
+# ── Duplicate records ────────────────────────────────────────────────────
+
+def _normalize_isbn(raw: str) -> str:
+    """Return an ISBN as 13 digits, or "" if it is not one.
+
+    Drops hyphens, spaces and qualifiers such as "(electronic bk.)", and
+    turns an ISBN-10 into its ISBN-13, so both forms of one ISBN match.
+    """
+    text = re.sub(r"[\s-]", "", str(raw).split("(")[0])
+    m = re.match(r"(97[89]\d{10}|\d{9}[\dXx])", text)
+    if not m:
+        return ""
+    isbn = m.group(1).upper()
+    if len(isbn) == 13:
+        return isbn
+    digits = "978" + isbn[:9]
+    check = (10 - sum((3 if i % 2 else 1) * int(d) for i, d in enumerate(digits)) % 10) % 10
+    return digits + str(check)
+
+
+def _find_shared_isbns(records: list[dict]) -> list[dict]:
+    """Group records that share an ISBN but have different OCLC numbers.
+
+    Records joined by any shared ISBN fall in one group. Returns one entry per
+    group: {"positions": [...], "isbns": [...]}, positions being indexes into
+    `records`, in order.
+    """
+    by_isbn: dict[str, list[int]] = {}
+    for pos, data in enumerate(records):
+        for isbn in {_normalize_isbn(x) for x in data.get("isbn", [])} - {""}:
+            by_isbn.setdefault(isbn, []).append(pos)
+
+    parent = list(range(len(records)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    shared: dict[str, list[int]] = {}
+    for isbn, positions in by_isbn.items():
+        oclcs = {records[p].get("oclc_number") or f"#{p}" for p in positions}
+        if len(oclcs) < 2:
+            continue  # the same record listed twice is not a duplicate
+        shared[isbn] = positions
+        for p in positions[1:]:
+            parent[root(p)] = root(positions[0])
+
+    groups: dict[int, dict] = {}
+    for isbn in sorted(shared):
+        g = groups.setdefault(root(shared[isbn][0]), {"positions": set(), "isbns": []})
+        g["positions"].update(shared[isbn])
+        g["isbns"].append(isbn)
+    result = [{"positions": sorted(g["positions"]), "isbns": g["isbns"]} for g in groups.values()]
+    return sorted(result, key=lambda g: g["positions"][0])
+
+
+def _label(number: int, data: dict) -> str:
+    oclc = data.get("oclc_number")
+    return f"{number} (OCLC {oclc})" if oclc else str(number)
+
+
+def _duplicate_notes(records: list[dict], first: int) -> tuple[dict[int, str], str]:
+    """Notes for results that share an ISBN, numbered from `first`.
+
+    Returns a line for each such record, by position, and a summary to put
+    after the results ("" when there is none).
+    """
+    groups = _find_shared_isbns(records)
+    if not groups:
+        return {}, ""
+    notes: dict[int, str] = {}
+    summary = [
+        "Possible duplicate records: these results share an ISBN but have different OCLC numbers.",
+    ]
+    for g in groups:
+        for p in g["positions"]:
+            others = ", ".join(_label(first + q, records[q]) for q in g["positions"] if q != p)
+            notes[p] = f"Same ISBN as result {others}" if len(g["positions"]) == 2 else f"Same ISBN as results {others}"
+        word = "ISBN" if len(g["isbns"]) == 1 else "ISBNs"
+        members = ", ".join(_label(first + q, records[q]) for q in g["positions"])
+        summary.append(f"  - {word} {', '.join(g['isbns'])}: results {members}")
+    summary.append(
+        "A shared ISBN often means one item catalogued twice, such as a brief e-book vendor "
+        "record beside a full one, so a library's holdings may sit on either record. "
+        "Publishers sometimes reuse an ISBN, so compare the records with worldcat_get_record "
+        "before treating them as one. Only the results on this page are compared."
+    )
+    return notes, "\n".join(summary)
+
+
 # ── Formatting helpers ───────────────────────────────────────────────────
 
-def _format_brief(i: int, data: dict) -> str:
-    """Format a record as brief search result text."""
+def _format_brief(i: int, data: dict, note: str = "") -> str:
+    """Format a record as brief search result text, with an optional note."""
     title = data.get("title", "Untitled")
     author = data.get("main_author", "")
     date = data.get("date", "")
@@ -324,7 +417,18 @@ def _format_brief(i: int, data: dict) -> str:
         line += f"\n   LCSH: {'; '.join(lcsh[:5])}"
     if oclc:
         line += f"\n   OCLC: {oclc}"
+    if note:
+        line += f"\n   {note}"
     return line
+
+
+def _format_results(parsed: list[dict], first: int) -> str:
+    """Brief records numbered from `first`, flagging any that share an ISBN."""
+    notes, summary = _duplicate_notes(parsed, first)
+    body = "\n\n".join(
+        _format_brief(first + p, d, notes.get(p, "")) for p, d in enumerate(parsed)
+    )
+    return body + ("\n\n" + "=" * 60 + "\n" + summary if summary else "")
 
 
 def _format_full(data: dict) -> str:
@@ -530,7 +634,8 @@ async def worldcat_search(
     Search WorldCat for books, journals, articles, and other library materials worldwide.
 
     Returns brief records with title, author, publication info, LC Classification,
-    Dewey Decimal, ISBN, LCSH subject headings, and OCLC number.
+    Dewey Decimal, ISBN, LCSH subject headings, and OCLC number. Results that share
+    an ISBN but have different OCLC numbers are flagged as possible duplicate records.
 
     Args:
         query: Search terms. For keyword/title/author/subject searches, provide
@@ -587,8 +692,7 @@ async def worldcat_search(
         header = f"WorldCat Search: {total} total results, showing {len(parsed)} (from record {start})\n"
         header += f"Query: {api_query}\n"
         header += "=" * 60 + "\n\n"
-        body = "\n\n".join(_format_brief(i, d) for i, d in enumerate(parsed, start))
-        return header + body
+        return header + _format_results(parsed, start)
 
     except httpx.HTTPStatusError as e:
         return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
@@ -647,7 +751,8 @@ async def worldcat_get_editions(oclc_number: str, count: int = 10) -> str:
     Get other editions and formats of a work from WorldCat.
 
     Useful for finding different editions (hardcover, paperback, ebook, audiobook),
-    translations, or reprints of the same work.
+    translations, or reprints of the same work. Editions that share an ISBN but have
+    different OCLC numbers are flagged as possible duplicate records.
 
     Args:
         oclc_number: The OCLC control number of the work
@@ -690,8 +795,7 @@ async def worldcat_get_editions(oclc_number: str, count: int = 10) -> str:
 
         header = f"Editions for OCLC {oclc_number}: {total} total, showing {len(parsed)}\n"
         header += "=" * 60 + "\n\n"
-        body = "\n\n".join(_format_brief(i, d) for i, d in enumerate(parsed, 1))
-        return header + body
+        return header + _format_results(parsed, 1)
 
     except httpx.HTTPStatusError as e:
         return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
