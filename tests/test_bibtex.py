@@ -72,7 +72,8 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(got["title"], r"Science \& technology: 50\% of \#1")
         self.assertEqual(got["author"], r"O'Brien \& Co, Mary and Smith\_Jones, Al")
         self.assertEqual(got["publisher"], r"Wiley \& Sons")
-        self.assertEqual(got["address"], r"New York \& London :")
+        # The mark that closes the place in the catalogue record is not exported
+        self.assertEqual(got["address"], r"New York \& London")
         self.assertEqual(got["edition"], r"2nd ed. \& rev.")
         self.assertEqual(got["isbn"], r"978\_0")
         self.assertEqual(got["note"], r"LC: PS3607.R348 P75\_2009")
