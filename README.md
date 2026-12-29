@@ -16,6 +16,11 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk) and the
 | `worldcat_export_ris` | Export results as RIS (for Zotero, EndNote, etc.) |
 | `worldcat_export_bibtex` | Export results as BibTeX |
 
+### BibTeX export
+
+- Characters LaTeX reads as commands (`&`, `%`, `_`, `#`, `$` and braces) are escaped, so a publisher such as "Wiley & Sons" no longer stops a LaTeX run.
+- Each entry has its own citation key: the first creator's family name and the year, in plain letters and digits (`Austen2009`). WorldCat writes dates such as `©2009.` and `DL 2013, cop. 2009`; only the year goes into the key. Entries that would share a key get `a`, `b`, `c`… after it, because BibTeX keeps only the first of two entries with the same key.
+
 ## Rich metadata
 
 Records include:
