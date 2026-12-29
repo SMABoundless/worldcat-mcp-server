@@ -15,6 +15,7 @@ Uses the WorldCat Discovery API v2 with OAuth 2.0 (wcapi scope).
 
 import os
 import re
+import unicodedata
 from typing import Optional
 try:
     # mcp 2.x renamed FastMCP to MCPServer
@@ -606,46 +607,147 @@ def _record_to_ris(data: dict) -> str:
     return "\n".join(lines)
 
 
-def _record_to_bibtex(data: dict) -> str:
-    """Convert a parsed record to BibTeX format."""
-    bib_type = "article" if data.get("issn") else "book"
-    author = data.get("main_author", "unknown")
-    last_name = author.split(",")[0].strip() if "," in author else author.split()[0] if author else "unknown"
-    last_name = "".join(c for c in last_name if c.isalnum())
-    year = data.get("date", "nd")
-    key = f"{last_name}{year}"
+# What LaTeX reads as a command or a marker, and what to write in its place
+_BIBTEX_ESCAPES = {
+    "\\": "\\textbackslash{}",
+    "{": "\\{",
+    "}": "\\}",
+    "&": "\\&",
+    "%": "\\%",
+    "$": "\\$",
+    "#": "\\#",
+    "_": "\\_",
+    "~": "\\textasciitilde{}",
+    "^": "\\textasciicircum{}",
+}
 
-    lines = [f"@{bib_type}{{{key},"]
+_LONE_BRACES = {"{": r"\textbraceleft{}", "}": r"\textbraceright{}"}
+
+
+def _lone_braces(text: str) -> set:
+    r"""The positions of the braces in a text that have no partner.
+
+    BibTeX counts braces even after a backslash, so "\{" on its own would leave
+    the field open and "\}" would close it early: either way the rest of the
+    file is misread.
+    """
+    lone, opened = set(), []
+    for i, c in enumerate(text):
+        if c == "{":
+            opened.append(i)
+        elif c == "}":
+            if opened:
+                opened.pop()
+            else:
+                lone.add(i)
+    lone.update(opened)
+    return lone
+
+
+def _bibtex_escape(text: str) -> str:
+    r"""Text made safe for a BibTeX field.
+
+    Paired braces become \{ and \}; a brace with no partner becomes a command.
+    """
+    lone = _lone_braces(text)
+    return "".join(_LONE_BRACES[c] if i in lone else _BIBTEX_ESCAPES.get(c, c) for i, c in enumerate(text))
+
+
+# Letters that do not decompose into a plain letter and an accent
+_ASCII_LETTERS = str.maketrans({
+    "ß": "ss", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O",
+    "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ı": "i",
+})
+
+
+def _ascii_letters(text: str) -> str:
+    """The plain letters and digits of a text, for a citation key."""
+    decomposed = unicodedata.normalize("NFKD", text.translate(_ASCII_LETTERS))
+    return re.sub(r"[^A-Za-z0-9]", "", decomposed)
+
+
+def _key_suffix(n: int) -> str:
+    """a, b, … z, aa, ab, …"""
+    s = ""
+    while n >= 0:
+        s = chr(97 + n % 26) + s
+        n = n // 26 - 1
+    return s
+
+
+def _bibtex_keys(records: list[dict]) -> list[str]:
+    """A citation key for each record: first creator's family name and year, "Austen2009".
+
+    Only plain letters and digits go in, because a comma, a brace or a space in
+    a key breaks the entry it heads, and WorldCat writes dates such as "©2009."
+    and "DL 2013, cop. 2009". The year is the first four digits that stand
+    together; a record without them gets "nd", and one without a creator
+    "unknown". No two keys are the same whatever their case (BibTeX does not
+    tell "Lee2020" from "lee2020", and drops the second of a pair): one that
+    is taken gets a, b, c… after it.
+    """
+    used: set[str] = set()
+    keys = []
+    for data in records:
+        author = data.get("main_author") or ""
+        family = author.split(",")[0] if "," in author else (author.split() or [""])[0]
+        year = re.search(r"(?<!\d)\d{4}(?!\d)", data.get("date") or "")
+        base = (_ascii_letters(family)[:40] or "unknown") + (year.group(0) if year else "nd")
+        key, n = base, 0
+        while key.lower() in used:
+            key = base + _key_suffix(n)
+            n += 1
+        used.add(key.lower())
+        keys.append(key)
+    return keys
+
+
+def _record_to_bibtex(data: dict, key: Optional[str] = None) -> str:
+    """Convert a parsed record to BibTeX format.
+
+    `key` is the entry's citation key; left out, it is the record's own (see
+    _bibtex_keys). A file of several records passes each one's key, so that no
+    two entries share one.
+    """
+    if key is None:
+        key = _bibtex_keys([data])[0]
+    bib_type = "article" if data.get("issn") else "book"
+
+    fields: list[tuple[str, str]] = []
     if data.get("title"):
-        lines.append(f"  title = {{{data['title']}}},")
+        fields.append(("title", data["title"]))
     authors = []
     if data.get("main_author"):
         authors.append(data["main_author"])
     authors.extend(data.get("added_authors", []))
     if authors:
-        lines.append(f"  author = {{{' and '.join(authors)}}},")
+        fields.append(("author", " and ".join(authors)))
     if data.get("publisher"):
-        lines.append(f"  publisher = {{{data['publisher']}}},")
+        fields.append(("publisher", data["publisher"]))
     if data.get("pub_place"):
-        lines.append(f"  address = {{{data['pub_place']}}},")
-    if year != "nd":
-        lines.append(f"  year = {{{year}}},")
+        fields.append(("address", data["pub_place"]))
+    if data.get("date"):
+        fields.append(("year", data["date"]))
     if data.get("edition"):
-        lines.append(f"  edition = {{{data['edition']}}},")
+        fields.append(("edition", data["edition"]))
     for isbn in data.get("isbn", [])[:1]:
-        lines.append(f"  isbn = {{{isbn}}},")
+        fields.append(("isbn", isbn))
     for issn in data.get("issn", [])[:1]:
-        lines.append(f"  issn = {{{issn}}},")
+        fields.append(("issn", issn))
     if data.get("lc_classification"):
-        lines.append(f"  note = {{LC: {data['lc_classification']}}},")
+        fields.append(("note", f"LC: {data['lc_classification']}"))
     lcsh = data.get("subjects", {}).get("Library of Congress Subject Headings", [])
     if lcsh:
-        lines.append(f"  keywords = {{{'; '.join(lcsh)}}},")
+        fields.append(("keywords", "; ".join(lcsh)))
     if data.get("summary"):
         ab = data["summary"]
         if len(ab) > 500:
             ab = ab[:500] + "..."
-        lines.append(f"  abstract = {{{ab}}},")
+        fields.append(("abstract", ab))
+
+    lines = [f"@{bib_type}{{{key},"]
+    for name, value in fields:
+        lines.append(f"  {name} = {{{_bibtex_escape(str(value))}}},")
     lines.append("}")
     return "\n".join(lines)
 
@@ -946,10 +1048,16 @@ async def worldcat_export_ris() -> str:
 async def worldcat_export_bibtex() -> str:
     """
     Export the most recent worldcat_search results as BibTeX format.
+
+    Characters LaTeX reads as commands (&, %, _, #, $ and braces) are escaped.
+    Each entry has its own citation key: the first creator's family name and
+    the year ("Austen2009"), with a, b, c… added where two would be the same.
     """
     if not _last_results:
         return "No results to export. Run worldcat_search first."
-    records = [_record_to_bibtex(data) for data in _last_results]
+    # Each entry gets its own key: two with the same key and BibTeX keeps only the first
+    keys = _bibtex_keys(_last_results)
+    records = [_record_to_bibtex(data, key) for data, key in zip(_last_results, keys)]
     count = len(records)
     return f"BibTeX Export ({count} records):\n\n" + "\n\n".join(records)
 
