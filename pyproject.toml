@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "worldcat-mcp-server"
+version = "1.0.0"
+description = "MCP server for WorldCat — 500M+ library records with LCSH subjects, LC/Dewey classification, and citation export"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "SMABoundless" },
+]
+keywords = ["mcp", "worldcat", "oclc", "library-catalog", "citations"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "mcp[cli]>=1.30.0,<3",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+worldcat-mcp-server = "worldcat_mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/SMABoundless/worldcat-mcp-server"
+Repository = "https://github.com/SMABoundless/worldcat-mcp-server"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/worldcat_mcp_server"]

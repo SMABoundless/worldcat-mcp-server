@@ -31,7 +31,8 @@ WSKEY_SECRET = os.environ.get("WORLDCAT_API_SECRET", "")
 TOKEN_URL = "https://oauth.oclc.org/token"
 BASE_URL = "https://americas.discovery.api.oclc.org/worldcat/search/v2"
 
-# This server's version, as it reports it to a client. Raise it when the server changes.
+# This server's version, as it reports it to a client. Raise it when the server changes,
+# here, in the copy of this file under src/ and in pyproject.toml.
 SERVER_VERSION = "1.0.0"
 
 
