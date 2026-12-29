@@ -1,0 +1,35 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.SMABoundless/worldcat",
+  "description": "Search WorldCat: 500M+ library records with subjects, classification and citation export",
+  "repository": {
+    "url": "https://github.com/SMABoundless/worldcat-mcp-server.git",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "worldcat-mcp-server",
+      "version": "1.0.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "description": "Your OCLC WSKey with the wcapi scope, from https://platform.worldcat.org/wskey/. Usually obtained through a library",
+          "isRequired": true,
+          "isSecret": true,
+          "name": "WORLDCAT_API_KEY"
+        },
+        {
+          "description": "The secret that belongs to the WSKey",
+          "isRequired": true,
+          "isSecret": true,
+          "name": "WORLDCAT_API_SECRET"
+        }
+      ]
+    }
+  ]
+}
