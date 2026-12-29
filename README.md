@@ -43,6 +43,12 @@ You need a WSKey with `wcapi` scope from the [OCLC Developer Network](https://pl
 ### 2. Install
 
 ```bash
+pip install worldcat-mcp-server
+```
+
+Or install from source:
+
+```bash
 cd worldcat-mcp-server
 python3 -m venv venv
 source venv/bin/activate
@@ -52,6 +58,23 @@ pip install -r requirements.txt
 ### 3. Add to Claude Desktop
 
 Add this to your `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "worldcat": {
+      "command": "uvx",
+      "args": ["worldcat-mcp-server"],
+      "env": {
+        "WORLDCAT_API_KEY": "your-wskey",
+        "WORLDCAT_API_SECRET": "your-wskey-secret"
+      }
+    }
+  }
+}
+```
+
+If you installed from source, run that copy instead:
 
 ```json
 {
@@ -72,8 +95,7 @@ Or if using Claude Code CLI:
 
 ```bash
 claude mcp add worldcat \
-  /path/to/worldcat-mcp-server/venv/bin/python \
-  /path/to/worldcat-mcp-server/server.py \
+  uvx worldcat-mcp-server \
   -e WORLDCAT_API_KEY=your-wskey \
   -e WORLDCAT_API_SECRET=your-wskey-secret
 ```
@@ -91,3 +113,5 @@ claude mcp add worldcat \
 ## License
 
 MIT
+
+<!-- mcp-name: io.github.SMABoundless/worldcat -->

@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 import server as worldcat_server  # noqa: E402
 
 EXPECTED_TOOLS = ['worldcat_export_bibtex', 'worldcat_export_ris', 'worldcat_get_citations', 'worldcat_get_editions', 'worldcat_get_record', 'worldcat_search', 'worldcat_search_by_subject']
-COMMANDS = [['server.py']]
+COMMANDS = [['server.py'], ['-c', 'from worldcat_mcp_server import main; main()']]
 ENV = {'WORLDCAT_API_KEY': 'test', 'WORLDCAT_API_SECRET': 'test'}
 
 
