@@ -31,7 +31,25 @@ WSKEY_SECRET = os.environ.get("WORLDCAT_API_SECRET", "")
 TOKEN_URL = "https://oauth.oclc.org/token"
 BASE_URL = "https://americas.discovery.api.oclc.org/worldcat/search/v2"
 
-mcp = FastMCP("WorldCat")
+# This server's version, as it reports it to a client. Raise it when the server changes.
+SERVER_VERSION = "1.0.0"
+
+
+def _create_server() -> FastMCP:
+    """The server, reporting its own version.
+
+    Left alone, mcp 2.x reports an empty version and mcp 1.x reports the SDK's.
+    """
+    try:
+        return FastMCP("WorldCat", version=SERVER_VERSION)
+    except TypeError:
+        # mcp 1.x takes no version
+        server = FastMCP("WorldCat")
+        server._mcp_server.version = SERVER_VERSION
+        return server
+
+
+mcp = _create_server()
 
 
 # ── Token management ─────────────────────────────────────────────────────
