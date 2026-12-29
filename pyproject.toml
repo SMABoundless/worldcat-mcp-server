@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "worldcat-mcp-server"
-version = "1.0.1"
+version = "1.0.2"
 description = "MCP server for WorldCat — 500M+ library records with LCSH subjects, LC/Dewey classification, and citation export"
 readme = "README.md"
 license = "MIT"
