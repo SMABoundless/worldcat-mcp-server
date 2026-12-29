@@ -16,6 +16,26 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk) and the
 | `worldcat_export_ris` | Export results as RIS (for Zotero, EndNote, etc.) |
 | `worldcat_export_bibtex` | Export results as BibTeX |
 
+### What the exports and citations take off
+
+WorldCat gives each field as the catalogue record holds it, with the punctuation that closes each part of the description. The RIS and BibTeX exports and the formatted citations write the fields without it:
+
+| Field | In the record | Exported |
+|-------|---------------|----------|
+| Title | `Pride and prejudice / by Jane Austen.` | `Pride and prejudice` |
+| Subtitle | `Simon's cat : une calamité de chat` | `Simon's cat: une calamité de chat` |
+| Place | `Philadelphia :, San Francisco :` | `Philadelphia; San Francisco` |
+| Publisher | `Knopf : Distributed by Random House` | `Knopf; Distributed by Random House` |
+| Year | `©2009.`, `[2014]`, `DL 2013, cop. 2009` | `2009`, `2014`, `2013` |
+| Name | `Kinsley, James.` | `Kinsley, James` |
+| Subject heading | `Horror tales.` | `Horror tales` |
+
+- **Title:** everything from ` / ` on (with a space on each side) names who wrote or edited the book, and is left out. A slash inside a word, as in `Either/or`, is part of the title.
+- **Year:** the first four digits that stand together in the date. A year in square brackets straight after them is taken in their place, because it is the cataloguer's reading of a date printed wrongly or in another calendar: `1990 [i.e. 1991]` gives `1991`. A date with no year, such as `[199-?]`, is exported as it is.
+- **Brackets and gaps:** square brackets round a whole place, publisher or edition are dropped (`[Waiheke Island]`). A note that the place, publisher or date is not known (`[S.l.]`, `[publisher not identified]`, `[n.d.]`) is left out, and the field with it.
+- **Full stops:** the stop that closes a field is dropped. It stays where it belongs to the last word: an initial (`Frank W.`) or a common abbreviation (`2nd ed.`, `etc.`, `Jr.`).
+- The search results and the full record still show the record as it is catalogued.
+
 ### BibTeX export
 
 - Characters LaTeX reads as commands (`&`, `%`, `_`, `#`, `$` and braces) are escaped, so a publisher such as "Wiley & Sons" no longer stops a LaTeX run.

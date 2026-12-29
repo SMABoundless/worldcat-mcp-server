@@ -561,8 +561,149 @@ def _format_full(data: dict) -> str:
 
 # ── Citation export helpers ──────────────────────────────────────────────
 
+# WorldCat gives each field as the catalogue record holds it, with the marks
+# that set one part of a description off from the next (ISBD punctuation):
+# "Pride and prejudice / Jane Austen.", "New York :", "©2009.". A reference
+# manager wants the title, the place and the year on their own, so the exports
+# and the formatted citations take the marks off. The search results and the
+# full record still show the record as it is catalogued.
+
+LCSH = "Library of Congress Subject Headings"
+
+# Words whose full stop is their own, so it stays when it ends a field
+_ABBREVIATIONS = frozenset(
+    "jr sr esq ed eds edn rev enl corr augm aufl ausg éd etc al inc co corp ltd bros pub publ dept univ"
+    " assn assoc vol vols no nos pt pts p pp ill illus cm ca st mt ft dr mr mrs ms prof hon gen col capt"
+    " lt sgt wm chas geo thos jos jas benj robt edw saml".split()
+)
+
+# What a cataloguer writes where the item names no place, publisher or date
+_NOT_GIVEN = frozenset({
+    "s.l", "s.n", "n.p", "n.d",
+    "place of publication not identified",
+    "publisher not identified",
+    "date of publication not identified",
+})
+
+# The marks that close one part of a description
+_CLOSING_MARKS = " \t:;,/="
+
+_YEAR = r"(?<!\d)\d{4}(?!\d)"
+
+
+def _drop_final_stop(text: str) -> str:
+    """Text without the full stop that closes a catalogue field.
+
+    The stop stays where it belongs to the last word: an initial ("Frank W."),
+    an abbreviation ("2nd ed.", "U.S.") or an ellipsis.
+    """
+    text = text.rstrip()
+    if not text.endswith(".") or text.endswith(".."):
+        return text
+    words = text[:-1].split()
+    last = words[-1].lstrip("([\"'") if words else ""
+    if len(last) <= 1 or "." in last or last.casefold() in _ABBREVIATIONS:
+        return text
+    return text[:-1].rstrip()
+
+
+def _unbracket(text: str) -> str:
+    """Text without the square brackets a cataloguer puts round what the item itself does not say."""
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]") and "[" not in text[1:] and "]" not in text[:-1]:
+        return text[1:-1].strip()
+    return text
+
+
+def _is_not_given(text: str) -> bool:
+    """Whether a text only says that the place, publisher or date is not known: "[S.l.]"."""
+    return _unbracket(text).rstrip(".").casefold() in _NOT_GIVEN
+
+
+def _export_title(title: str) -> str:
+    """A title without the statement of responsibility that follows " / ", or the space before a colon."""
+    main = re.split(r"\s+/(?:\s+|$)", title, maxsplit=1)[0]
+    main = re.sub(r"\s+([:;,])(?=\s|$)", r"\1", main)
+    return _drop_final_stop(main.rstrip(_CLOSING_MARKS)) or title
+
+
+def _export_name(name: str) -> str:
+    """A name without the stop or comma that closed it: "Kinsley, James." becomes "Kinsley, James"."""
+    return _drop_final_stop(name.rstrip(_CLOSING_MARKS))
+
+
+def _export_imprint(text: str) -> str:
+    """A place or a publisher without its closing marks.
+
+    "New York :" becomes "New York", and "Philadelphia :, San Francisco :"
+    becomes "Philadelphia; San Francisco". A part that only says the place or
+    publisher is not known is left out.
+    """
+    parts = []
+    for part in re.split(r"\s+[:;](?:\s*,)?(?:\s+|$)", text):
+        part = _unbracket(part.rstrip(_CLOSING_MARKS))
+        if part and not _is_not_given(part) and part not in parts:
+            parts.append(part)
+    return "; ".join(parts)
+
+
+def _year(date: str) -> str:
+    """The year of publication in a date as WorldCat writes it, or "" where it has none.
+
+    The first four digits that stand together: 2009 in "©2009.", 2013 in
+    "DL 2013, cop. 2009". A year in square brackets straight after them is the
+    cataloguer's reading of a date the item gives wrongly or in another
+    calendar, and is the one taken: "1990 [i.e. 1991]", "5730 [1969 or 1970]".
+    """
+    read = re.search(rf"{_YEAR}\s*\[(?:i\.\s*e\.,?\s*)?({_YEAR})", date)
+    if read:
+        return read.group(1)
+    first = re.search(_YEAR, date)
+    return first.group(0) if first else ""
+
+
+def _export_date(date: str) -> str:
+    """The year of a date; where it has none ("[199-?]"), the date without its closing stop."""
+    year = _year(date)
+    if year:
+        return year
+    text = _drop_final_stop(date.rstrip(_CLOSING_MARKS))
+    return "" if _is_not_given(text) else text
+
+
+def _export_edition(edition: str) -> str:
+    """An edition statement without its closing marks: "First edition." becomes "First edition"."""
+    return _drop_final_stop(_unbracket(edition.rstrip(_CLOSING_MARKS)))
+
+
+def _for_export(data: dict) -> dict:
+    """A parsed record with the cataloguing marks taken off the fields a citation uses.
+
+    The record passed in is left as it is. Cleaning a cleaned record changes nothing.
+    """
+    out = dict(data)
+    for field, clean in (
+        ("title", _export_title),
+        ("main_author", _export_name),
+        ("publisher", _export_imprint),
+        ("pub_place", _export_imprint),
+        ("date", _export_date),
+        ("edition", _export_edition),
+    ):
+        if data.get(field):
+            out[field] = clean(str(data[field]))
+    if data.get("added_authors"):
+        names = [_export_name(str(a)) for a in data["added_authors"]]
+        out["added_authors"] = [n for n in names if n]
+    subjects = data.get("subjects") or {}
+    if subjects.get(LCSH):
+        out["subjects"] = {**subjects, LCSH: [_drop_final_stop(str(term)) for term in subjects[LCSH]]}
+    return out
+
+
 def _record_to_ris(data: dict) -> str:
     """Convert a parsed record to RIS format."""
+    data = _for_export(data)
     has_issn = bool(data.get("issn"))
     ris_type = "JOUR" if has_issn else "BOOK"
 
@@ -590,7 +731,7 @@ def _record_to_ris(data: dict) -> str:
     if data.get("dewey_classification"):
         lines.append(f"CN  - DDC: {data['dewey_classification']}")
     # Include LCSH as keywords
-    lcsh = data.get("subjects", {}).get("Library of Congress Subject Headings", [])
+    lcsh = data.get("subjects", {}).get(LCSH, [])
     for term in lcsh:
         lines.append(f"KW  - {term}")
     if data.get("summary"):
@@ -680,8 +821,8 @@ def _bibtex_keys(records: list[dict]) -> list[str]:
 
     Only plain letters and digits go in, because a comma, a brace or a space in
     a key breaks the entry it heads, and WorldCat writes dates such as "©2009."
-    and "DL 2013, cop. 2009". The year is the first four digits that stand
-    together; a record without them gets "nd", and one without a creator
+    and "DL 2013, cop. 2009". The year is the one the entry's year field gets
+    (see _year); a record without one gets "nd", and one without a creator
     "unknown". No two keys are the same whatever their case (BibTeX does not
     tell "Lee2020" from "lee2020", and drops the second of a pair): one that
     is taken gets a, b, c… after it.
@@ -691,8 +832,7 @@ def _bibtex_keys(records: list[dict]) -> list[str]:
     for data in records:
         author = data.get("main_author") or ""
         family = author.split(",")[0] if "," in author else (author.split() or [""])[0]
-        year = re.search(r"(?<!\d)\d{4}(?!\d)", data.get("date") or "")
-        base = (_ascii_letters(family)[:40] or "unknown") + (year.group(0) if year else "nd")
+        base = (_ascii_letters(family)[:40] or "unknown") + (_year(str(data.get("date") or "")) or "nd")
         key, n = base, 0
         while key.lower() in used:
             key = base + _key_suffix(n)
@@ -711,6 +851,7 @@ def _record_to_bibtex(data: dict, key: Optional[str] = None) -> str:
     """
     if key is None:
         key = _bibtex_keys([data])[0]
+    data = _for_export(data)
     bib_type = "article" if data.get("issn") else "book"
 
     fields: list[tuple[str, str]] = []
@@ -736,7 +877,7 @@ def _record_to_bibtex(data: dict, key: Optional[str] = None) -> str:
         fields.append(("issn", issn))
     if data.get("lc_classification"):
         fields.append(("note", f"LC: {data['lc_classification']}"))
-    lcsh = data.get("subjects", {}).get("Library of Congress Subject Headings", [])
+    lcsh = data.get("subjects", {}).get(LCSH, [])
     if lcsh:
         fields.append(("keywords", "; ".join(lcsh)))
     if data.get("summary"):
@@ -948,6 +1089,8 @@ async def worldcat_get_citations(oclc_number: str, format: str = "all") -> str:
     Get formatted citations for a WorldCat record in standard citation styles.
 
     Returns citations in APA, Chicago, Harvard, MLA, and Turabian formats.
+    The title, place, publisher and year are given without the catalogue's
+    punctuation: "©2009." is 2009, and the title stops before "/ by Jane Austen.".
 
     Args:
         oclc_number: The OCLC control number
@@ -961,12 +1104,13 @@ async def worldcat_get_citations(oclc_number: str, format: str = "all") -> str:
         if not records:
             return f"No record found for OCLC number: {oclc_number}"
 
-        parsed = _parse_bib_record(records[0])
+        # Without the catalogue's marks: "©2009." is 2009, and "New York :" is New York
+        parsed = _for_export(_parse_bib_record(records[0]))
         title = parsed.get("title", "Untitled")
         author = parsed.get("main_author", "")
         publisher = parsed.get("publisher", "")
         pub_place = parsed.get("pub_place", "")
-        year = parsed.get("date", "n.d.")
+        year = parsed.get("date") or "n.d."
 
         author_last = author.split(",")[0].strip() if "," in author else author
         author_first = author.split(",")[1].strip() if "," in author else ""
@@ -1036,6 +1180,11 @@ async def worldcat_export_ris() -> str:
     """
     Export the most recent worldcat_search results as RIS format.
     Save output as a .ris file and import into Zotero: File -> Import.
+
+    Fields are written without the catalogue's punctuation: the year alone
+    ("©2009." is 2009), the title without the "/ by Jane Austen." that follows
+    it, and places, publishers, names and subject headings without the marks
+    that close them ("New York :" is New York).
     """
     if not _last_results:
         return "No results to export. Run worldcat_search first."
@@ -1049,6 +1198,10 @@ async def worldcat_export_bibtex() -> str:
     """
     Export the most recent worldcat_search results as BibTeX format.
 
+    Fields are written without the catalogue's punctuation: the year alone
+    ("©2009." is 2009), the title without the "/ by Jane Austen." that follows
+    it, and places, publishers, names and subject headings without the marks
+    that close them ("New York :" is New York).
     Characters LaTeX reads as commands (&, %, _, #, $ and braces) are escaped.
     Each entry has its own citation key: the first creator's family name and
     the year ("Austen2009"), with a, b, c… added where two would be the same.
