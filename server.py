@@ -90,6 +90,15 @@ async def _get_json(path: str, params: dict = None) -> dict:
         return resp.json()
 
 
+def _failure(e: Exception) -> str:
+    """What to tell the user when a request failed for a reason other than an HTTP error status."""
+    if isinstance(e, httpx.TimeoutException):
+        # httpx gives a timeout no message of its own
+        return "Error: WorldCat did not answer in time. Try again shortly."
+    # A dropped connection can come without a message too
+    return f"Error: {str(e) or type(e).__name__}"
+
+
 # ── Response parsing helpers ─────────────────────────────────────────────
 
 def _get_title(rec: dict) -> str:
@@ -977,7 +986,7 @@ async def worldcat_search(
     except httpx.HTTPStatusError as e:
         return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
     except Exception as e:
-        return f"Error: {str(e)}"
+        return _failure(e)
 
 
 @mcp.tool()
@@ -1022,7 +1031,7 @@ async def worldcat_get_record(oclc_number: str) -> str:
             return f"No record found for OCLC number: {oclc_number}"
         return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
     except Exception as e:
-        return f"Error: {str(e)}"
+        return _failure(e)
 
 
 @mcp.tool()
@@ -1080,7 +1089,7 @@ async def worldcat_get_editions(oclc_number: str, count: int = 10) -> str:
     except httpx.HTTPStatusError as e:
         return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
     except Exception as e:
-        return f"Error: {str(e)}"
+        return _failure(e)
 
 
 @mcp.tool()
@@ -1143,7 +1152,7 @@ async def worldcat_get_citations(oclc_number: str, format: str = "all") -> str:
     except httpx.HTTPStatusError as e:
         return f"WorldCat API error: {e.response.status_code} -- {e.response.text[:500]}"
     except Exception as e:
-        return f"Error: {str(e)}"
+        return _failure(e)
 
 
 @mcp.tool()
